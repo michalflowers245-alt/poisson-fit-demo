@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f1419" />
+  <meta name="description" content="用模拟公交到站样本演示泊松分布参数 λ 的最大似然估计和 PMF 拟合。" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <title>公交车每小时到站数量——泊松分布动态拟合</title>
+  <style>
+    :root {
+      --bg0: #0f1419;
+      --bg1: #1a2332;
+      --ink: #e8eef6;
+      --muted: #8b9bb4;
+      --bar: #4a90c8;
+      --line: #e85d4c;
+      --accent: #f0c14a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(1200px 600px at 10% -10%, #243044 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #2a1f28 0%, transparent 50%),
+        var(--bg0);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 28px 16px 40px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: clamp(1.15rem, 2.5vw, 1.55rem);
+      font-weight: 650;
+      letter-spacing: 0.02em;
+    }
+    .sub {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .panel {
+      width: min(960px, 100%);
+      background: linear-gradient(180deg, rgba(255,255,255,0.04), transparent), var(--bg1);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 16px;
+      padding: 16px 16px 10px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.35);
+    }
+    canvas {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.22);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-top: 12px;
+      padding: 4px 2px 8px;
+    }
+    button {
+      appearance: none;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.06);
+      color: var(--ink);
+      border-radius: 999px;
+      padding: 8px 16px;
+      font: inherit;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.1s;
+    }
+    button:hover { background: rgba(255,255,255,0.12); }
+    button:active { transform: scale(0.98); }
+    button.primary {
+      background: #c44a3d;
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .legend {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-left: auto;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .swatch {
+      display: inline-block;
+      width: 14px;
+      height: 10px;
+      border-radius: 2px;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .swatch.hist { background: var(--bar); opacity: 0.7; }
+    .swatch.pmf { background: var(--line); }
+  </style>
+</head>
+<body>
+  <h1>公交车每小时到站数量——泊松分布动态拟合</h1>
+  <p class="sub">逐帧采集到站样本 · 实时 MLE 估计 λ · 经验直方图 + 泊松 PMF</p>
+
+  <div class="panel">
+    <canvas id="chart" width="920" height="520"></canvas>
+    <div class="controls">
+      <button class="primary" id="btnToggle">暂停</button>
+      <button id="btnReset">重置</button>
+      <div class="legend">
+        <span><i class="swatch hist"></i>经验分布（透明度 0.6）</span>
+        <span><i class="swatch pmf"></i>泊松 PMF 拟合</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const TRUE_LAMBDA = 6.5;
+      const SAMPLES_PER_FRAME = 80;  // 每帧大批量采样
+      const INITIAL_SAMPLES = 200;   // 启动时先铺一批，避免从 0 起步显得太少
+      const MAX_K = 20;
+      const FRAME_MS = 300;
+      const RESET_AT = 5000;         // 累积到这么多样本再循环重置
+
+      const canvas = document.getElementById("chart");
+      const ctx = canvas.getContext("2d");
+      const btnToggle = document.getElementById("btnToggle");
+      const btnReset = document.getElementById("btnReset");
+      let logicalWidth = 920;
+      let logicalHeight = 520;
+      let renderScale = 1;
+
+      let samples = [];
+      let playing = true;
+      let lastTs = 0;
+      let accum = 0;
+
+      // 伪随机（可复现）
+      let seed = 42;
+      function rand() {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 0x100000000;
+      }
+
+      // Knuth 泊松采样
+      function samplePoisson(lambda) {
+        const L = Math.exp(-lambda);
+        let k = 0;
+        let p = 1;
+        do {
+          k++;
+          p *= rand();
+        } while (p > L);
+        return k - 1;
+      }
+
+      function factorial(n) {
+        let r = 1;
+        for (let i = 2; i <= n; i++) r *= i;
+        return r;
+      }
+
+      function poissonPmf(k, lambda) {
+        if (lambda <= 0) return k === 0 ? 1 : 0;
+        return Math.exp(-lambda) * Math.pow(lambda, k) / factorial(k);
+      }
+
+      function mleLambda(arr) {
+        if (!arr.length) return 0;
+        return arr.reduce((a, b) => a + b, 0) / arr.length;
+      }
+
+      function reset() {
+        samples = [];
+        seed = 42;
+        accum = 0;
+        for (let i = 0; i < INITIAL_SAMPLES; i++) {
+          samples.push(samplePoisson(TRUE_LAMBDA));
+        }
+        draw();
+      }
+
+      function step() {
+        for (let i = 0; i < SAMPLES_PER_FRAME; i++) {
+          samples.push(samplePoisson(TRUE_LAMBDA));
+        }
+        if (samples.length >= RESET_AT) {
+          reset();
+        }
+      }
+
+      function draw() {
+        const W = logicalWidth;
+        const H = logicalHeight;
+        const pad = { l: 64, r: 28, t: 28, b: 58 };
+        const plotW = W - pad.l - pad.r;
+        const plotH = H - pad.t - pad.b;
+
+        ctx.clearRect(0, 0, W, H);
+
+        // 背景格线
+        ctx.fillStyle = "rgba(0,0,0,0.15)";
+        ctx.fillRect(pad.l, pad.t, plotW, plotH);
+
+        const lam = mleLambda(samples);
+        const counts = new Array(MAX_K + 1).fill(0);
+        for (const x of samples) {
+          if (x >= 0 && x <= MAX_K) counts[x]++;
+        }
+        const n = samples.length || 1;
+        const emp = counts.map((c) => c / n);
+        const pmf = [];
+        for (let k = 0; k <= MAX_K; k++) pmf.push(poissonPmf(k, Math.max(lam, 1e-9)));
+
+        const yMax = Math.max(0.12, ...emp, ...pmf) * 1.3;
+        const barW = plotW / (MAX_K + 1);
+
+        function xCenter(k) {
+          return pad.l + (k + 0.5) * barW;
+        }
+        function yOf(p) {
+          return pad.t + plotH - (p / yMax) * plotH;
+        }
+
+        // Y 网格
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.lineWidth = 1;
+        const yTicks = 5;
+        for (let i = 0; i <= yTicks; i++) {
+          const p = (yMax * i) / yTicks;
+          const y = yOf(p);
+          ctx.beginPath();
+          ctx.moveTo(pad.l, y);
+          ctx.lineTo(pad.l + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = "#8b9bb4";
+          ctx.font = "12px PingFang SC, sans-serif";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText(p.toFixed(2), pad.l - 8, y);
+        }
+
+        // 经验直方图（透明度 0.6），对齐整数
+        for (let k = 0; k <= MAX_K; k++) {
+          const h = (emp[k] / yMax) * plotH;
+          const x = pad.l + k * barW + barW * 0.1;
+          const w = barW * 0.8;
+          ctx.fillStyle = "rgba(74, 144, 200, 0.6)";
+          ctx.fillRect(x, pad.t + plotH - h, w, h);
+        }
+
+        // 泊松 PMF 折线 + 标记
+        ctx.beginPath();
+        ctx.strokeStyle = "#e85d4c";
+        ctx.lineWidth = 2.5;
+        for (let k = 0; k <= MAX_K; k++) {
+          const x = xCenter(k);
+          const y = yOf(pmf[k]);
+          if (k === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        for (let k = 0; k <= MAX_K; k++) {
+          const x = xCenter(k);
+          const y = yOf(pmf[k]);
+          ctx.beginPath();
+          ctx.fillStyle = "#e85d4c";
+          ctx.arc(x, y, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#1a2332";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+
+        // 坐标轴
+        ctx.strokeStyle = "rgba(255,255,255,0.35)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(pad.l, pad.t);
+        ctx.lineTo(pad.l, pad.t + plotH);
+        ctx.lineTo(pad.l + plotW, pad.t + plotH);
+        ctx.stroke();
+
+        // X 刻度（整数）
+        ctx.fillStyle = "#8b9bb4";
+        ctx.font = "12px PingFang SC, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let k = 0; k <= MAX_K; k++) {
+          if (k % 2 !== 0 && MAX_K > 12) continue;
+          const x = xCenter(k);
+          ctx.fillText(String(k), x, pad.t + plotH + 8);
+        }
+
+        // 轴标签
+        ctx.fillStyle = "#e8eef6";
+        ctx.font = "600 14px PingFang SC, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("每小时到站公交车数量", pad.l + plotW / 2, H - 18);
+
+        ctx.save();
+        ctx.translate(18, pad.t + plotH / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText("概率", 0, 0);
+        ctx.restore();
+
+        // 信息框：样本量、λ
+        const boxX = pad.l + plotW - 210;
+        const boxY = pad.t + 12;
+        ctx.fillStyle = "rgba(240, 193, 74, 0.92)";
+        roundRect(ctx, boxX, boxY, 198, 58, 8);
+        ctx.fill();
+        ctx.fillStyle = "#1a1520";
+        ctx.font = "600 14px PingFang SC, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(`样本量 n = ${samples.length}`, boxX + 14, boxY + 12);
+        ctx.fillText(`拟合 λ = ${lam.toFixed(3)}`, boxX + 14, boxY + 34);
+      }
+
+      function roundRect(c, x, y, w, h, r) {
+        c.beginPath();
+        c.moveTo(x + r, y);
+        c.arcTo(x + w, y, x + w, y + h, r);
+        c.arcTo(x + w, y + h, x, y + h, r);
+        c.arcTo(x, y + h, x, y, r);
+        c.arcTo(x, y, x + w, y, r);
+        c.closePath();
+      }
+
+      function resizeCanvas() {
+        const width = canvas.clientWidth || 920;
+        const height = width * (520 / 920);
+        const scale = Math.min(window.devicePixelRatio || 1, 2);
+        const pixelWidth = Math.round(width * scale);
+        const pixelHeight = Math.round(height * scale);
+        if (canvas.width === pixelWidth && canvas.height === pixelHeight && renderScale === scale) return;
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        logicalWidth = width;
+        logicalHeight = height;
+        renderScale = scale;
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        draw();
+      }
+
+      function loop(ts) {
+        if (!lastTs) lastTs = ts;
+        const dt = ts - lastTs;
+        lastTs = ts;
+        if (playing) {
+          accum += dt;
+          while (accum >= FRAME_MS) {
+            accum -= FRAME_MS;
+            step();
+          }
+        }
+        draw();
+        requestAnimationFrame(loop);
+      }
+
+      btnToggle.addEventListener("click", () => {
+        playing = !playing;
+        btnToggle.textContent = playing ? "暂停" : "继续";
+      });
+      btnReset.addEventListener("click", reset);
+
+      window.addEventListener("resize", resizeCanvas);
+      resizeCanvas();
+      reset();
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>

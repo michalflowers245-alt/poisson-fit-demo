@@ -23,6 +23,14 @@ python bus_poisson_fit.py
 
 脚本默认弹出动画窗口。如需保存 GIF，在脚本顶部把 `SAVE_GIF` 设为 `True`；输出文件名由 `GIF_PATH` 控制。
 
+运行样本均值估计的自动化检查：
+
+```bash
+python -m unittest discover -s tests
+```
+
+这些检查覆盖 λ 的最大似然估计与固定种子的模拟样本，不会启动图形窗口；它们不能代替 Matplotlib 窗口和 GIF 导出的人工验收。
+
 ## 示例参数和计算
 
 - 模拟设定：真实 λ = 6.5 辆/小时，随机种子为 42。
@@ -40,6 +48,7 @@ python bus_poisson_fit.py
 index.html          离线浏览器动画
 bus_poisson_fit.py  Matplotlib 动画脚本
 requirements.txt    Python 依赖
+tests/              样本均值估计与确定性模拟测试
 ```
 
 ## 限制
